@@ -1,0 +1,866 @@
+// ============================================================
+//  CFYE Intern Dashboard — Google Apps Script (Fixed)
+// ============================================================
+
+const SPREADSHEET_ID = '1rjHFXputugDrwbsnzgBZmFK5EF0PM27Xfa_hINUX5mA';
+
+// ─────────────────────────────────────────────
+//  1. Menu
+// ─────────────────────────────────────────────
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('📊 Interns Performance Dashboard')
+    .addItem('Open Dashboard', 'openDashboard')
+    .addToUi();
+}
+
+function openDashboard() {
+  const url = ScriptApp.getService().getUrl();
+  const html = HtmlService.createHtmlOutput(
+    '<script>window.open("' + url + '","_blank");google.script.host.close();<\/script>'
+  ).setWidth(1).setHeight(1);
+  SpreadsheetApp.getUi().showModalDialog(html, 'Opening Dashboard...');
+}
+
+// ─────────────────────────────────────────────
+//  2. Web App Entry Point
+// ─────────────────────────────────────────────
+function doGet() {
+  return HtmlService.createHtmlOutput(buildShell())
+    .setTitle('CFYE Intern Dashboard')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+// ─────────────────────────────────────────────
+//  3. Called from client via google.script.run
+// ─────────────────────────────────────────────
+function getDataForClient() {
+  return getData();
+}
+
+// ─────────────────────────────────────────────
+//  4. Helper: parse any date format
+// ─────────────────────────────────────────────
+function parseDate(val) {
+  if (!val) return null;
+  if (val instanceof Date) {
+    if (!isNaN(val.getTime())) return val;
+    return null;
+  }
+  const str = val.toString().trim();
+  if (!str) return null;
+  let d = new Date(str);
+  if (!isNaN(d.getTime())) return d;
+  const dmyMatch = str.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2}))?/);
+  if (dmyMatch) {
+    const day  = parseInt(dmyMatch[1]);
+    const mon  = parseInt(dmyMatch[2]) - 1;
+    const year = parseInt(dmyMatch[3]);
+    const hr   = dmyMatch[4] ? parseInt(dmyMatch[4]) : 0;
+    const min  = dmyMatch[5] ? parseInt(dmyMatch[5]) : 0;
+    d = new Date(year, mon, day, hr, min);
+    if (!isNaN(d.getTime())) return d;
+  }
+  const num = parseFloat(str);
+  if (!isNaN(num) && num > 40000 && num < 60000) {
+    d = new Date((num - 25569) * 86400 * 1000);
+    if (!isNaN(d.getTime())) return d;
+  }
+  return null;
+}
+
+// ─────────────────────────────────────────────
+//  5. getData
+// ─────────────────────────────────────────────
+function getData() {
+  const ss       = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const actSheet = ss.getSheetByName('Activity');
+  const s6Sheet  = ss.getSheetByName('Sheet6');
+
+  if (!actSheet) throw new Error('Sheet "Activity" not found');
+  if (!s6Sheet)  throw new Error('Sheet "Sheet6" not found');
+
+  const actRows = actSheet.getDataRange().getValues();
+  const s6Rows  = s6Sheet.getDataRange().getValues();
+
+  const ACT_CALLER     = 0;
+  const ACT_STATUS     = 13;
+  const ACT_BEN        = 14;
+  const ACT_LINK_PROOF = 15;
+  const ACT_TIME       = 17;
+  const S6_CALLER      = 25;
+  const S6_DATE        = 0;
+
+  function normalizeName(raw) {
+    if (!raw) return null;
+    const name = raw.toString().trim();
+    if (!name) return null;
+    if (/alaa/i.test(name)) return 'Alaa Sawy';
+    return name;
+  }
+
+  function isEmployed(benLow) {
+    return benLow === 'employed with proof' ||
+           benLow === 'employed without proof' ||
+           benLow === 'employed withour proof';
+  }
+
+  const interns = {};
+  const tz = Session.getScriptTimeZone();
+  const totalCalls = actRows.length - 1;
+
+  function getIntern(raw) {
+    const name = normalizeName(raw);
+    if (!name) return null;
+    if (!interns[name]) {
+      interns[name] = {
+        name,
+        total_calls: 0, contacted: 0,
+        answered: 0, no_answer: 0, callback: 0, wrong: 0,
+        employed: 0, emp_with_proof: 0, emp_no_proof: 0,
+        not_employed: 0, not_match: 0, dont_take: 0,
+        not_interested: 0, duplicated: 0,
+        link_proof: 0, forms: 0,
+        hours: {}, days: {}, dayForms: {}
+      };
+    }
+    return interns[name];
+  }
+
+  for (let i = 1; i < actRows.length; i++) {
+    const row    = actRows[i];
+    const intern = getIntern(row[ACT_CALLER]);
+    if (!intern) continue;
+
+    intern.total_calls++;
+
+    const status  = (row[ACT_STATUS]     || '').toString().trim();
+    const ben     = (row[ACT_BEN]        || '').toString().trim();
+    const benLow  = ben.toLowerCase();
+    const linkVal = (row[ACT_LINK_PROOF] || '').toString().trim();
+    const hasLink = linkVal !== '';
+
+    if (status !== '') {
+      intern.contacted++;
+      if      (status === 'Answered')     intern.answered++;
+      else if (status === 'No answer')    intern.no_answer++;
+      else if (status === 'Call Back')    intern.callback++;
+      else if (status === 'Wrong Number') intern.wrong++;
+    }
+
+    if (ben !== '') {
+      if (isEmployed(benLow)) {
+        intern.employed++;
+        if (hasLink) intern.emp_with_proof++;
+        else         intern.emp_no_proof++;
+      } else if (benLow === 'not employed')                                        intern.not_employed++;
+      else if (benLow === 'not match criteria' || benLow === 'not match craitria') intern.not_match++;
+      else if (benLow.indexOf("don't take service") !== -1 ||
+               benLow.indexOf("dont take service") !== -1)                         intern.dont_take++;
+      else if (benLow === 'not interested')                                         intern.not_interested++;
+      else if (benLow === 'duplicated')                                             intern.duplicated++;
+    }
+
+    if (hasLink) intern.link_proof++;
+
+    const parsed = parseDate(row[ACT_TIME]);
+    if (parsed) {
+      const h   = parsed.getHours();
+      const day = Utilities.formatDate(parsed, tz, 'yyyy-MM-dd');
+
+      if (!intern.hours[h]) intern.hours[h] = { answered:0, no_answer:0, callback:0, wrong:0 };
+      if      (status === 'Answered')     intern.hours[h].answered++;
+      else if (status === 'No answer')    intern.hours[h].no_answer++;
+      else if (status === 'Call Back')    intern.hours[h].callback++;
+      else if (status === 'Wrong Number') intern.hours[h].wrong++;
+
+      if (!intern.days[day]) {
+        intern.days[day] = {
+          total_calls:0, contacted:0,
+          answered:0, no_answer:0, callback:0, wrong:0,
+          employed:0, emp_with_proof:0, emp_no_proof:0,
+          not_employed:0, not_match:0, dont_take:0,
+          not_interested:0, duplicated:0, link_proof:0,
+          hours:{}
+        };
+      }
+      intern.days[day].total_calls++;
+      if (status !== '') {
+        intern.days[day].contacted++;
+        if      (status === 'Answered')     intern.days[day].answered++;
+        else if (status === 'No answer')    intern.days[day].no_answer++;
+        else if (status === 'Call Back')    intern.days[day].callback++;
+        else if (status === 'Wrong Number') intern.days[day].wrong++;
+      }
+      if (ben !== '') {
+        if (isEmployed(benLow)) {
+          intern.days[day].employed++;
+          if (hasLink) intern.days[day].emp_with_proof++;
+          else         intern.days[day].emp_no_proof++;
+        } else if (benLow === 'not employed')                                        intern.days[day].not_employed++;
+        else if (benLow === 'not match criteria' || benLow === 'not match craitria') intern.days[day].not_match++;
+        else if (benLow.indexOf("don't take service") !== -1 ||
+                 benLow.indexOf("dont take service") !== -1)                         intern.days[day].dont_take++;
+        else if (benLow === 'not interested')                                         intern.days[day].not_interested++;
+        else if (benLow === 'duplicated')                                             intern.days[day].duplicated++;
+      }
+      if (hasLink) intern.days[day].link_proof++;
+
+      if (!intern.days[day].hours[h]) intern.days[day].hours[h] = { answered:0, no_answer:0, callback:0, wrong:0 };
+      if      (status === 'Answered')     intern.days[day].hours[h].answered++;
+      else if (status === 'No answer')    intern.days[day].hours[h].no_answer++;
+      else if (status === 'Call Back')    intern.days[day].hours[h].callback++;
+      else if (status === 'Wrong Number') intern.days[day].hours[h].wrong++;
+    }
+  }
+
+  for (let i = 1; i < s6Rows.length; i++) {
+    const intern = getIntern(s6Rows[i][S6_CALLER]);
+    if (!intern) continue;
+    intern.forms++;
+    const parsed = parseDate(s6Rows[i][S6_DATE]);
+    if (parsed) {
+      const day = Utilities.formatDate(parsed, tz, 'yyyy-MM-dd');
+      intern.dayForms[day] = (intern.dayForms[day] || 0) + 1;
+    }
+  }
+
+  const allDays = new Set();
+  Object.values(interns).forEach(intern =>
+    Object.keys(intern.days).forEach(d => allDays.add(d))
+  );
+
+  return {
+    interns,
+    dates: [...allDays].sort(),
+    totalCalls,
+    generated: new Date().toLocaleString('en-EG', { timeZone: 'Africa/Cairo' })
+  };
+}
+
+// ─────────────────────────────────────────────
+//  6. Shell HTML — loads data via google.script.run
+// ─────────────────────────────────────────────
+function buildShell() {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CFYE Intern Dashboard</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"><\/script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:Arial,sans-serif;background:#f4f6f9;color:#1a1a1a;min-height:100vh}
+
+/* Loading */
+#loadingScreen{
+  position:fixed;inset:0;background:#f4f6f9;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  z-index:999;gap:16px
+}
+.spinner{
+  width:40px;height:40px;border:4px solid #e0e0e0;
+  border-top-color:#4285F4;border-radius:50%;
+  animation:spin .8s linear infinite
+}
+@keyframes spin{to{transform:rotate(360deg)}}
+.load-text{font-size:14px;color:#888}
+
+/* Topbar */
+.topbar{
+  background:#fff;border-bottom:1px solid #e0e0e0;padding:14px 24px;
+  display:flex;align-items:center;justify-content:space-between;
+  flex-wrap:wrap;gap:10px;position:sticky;top:0;z-index:100
+}
+.sub{font-size:12px;color:#888;margin-top:2px}
+
+/* Multi-select filters */
+.filters{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap}
+.filter-group{position:relative}
+.filter-group label{font-size:11px;color:#888;display:block;margin-bottom:3px}
+.ms-wrapper{position:relative}
+.ms-trigger{
+  font-size:13px;padding:7px 30px 7px 12px;border-radius:8px;
+  border:1px solid #ddd;background:#fff;cursor:pointer;
+  min-width:160px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  display:flex;align-items:center;position:relative;user-select:none;
+  font-family:Arial,sans-serif
+}
+.ms-trigger::after{content:'▾';position:absolute;right:10px;color:#aaa;font-size:11px}
+.ms-dropdown{
+  position:absolute;top:calc(100% + 4px);left:0;background:#fff;
+  border:1px solid #ddd;border-radius:10px;min-width:210px;max-height:280px;
+  overflow-y:auto;z-index:200;display:none;
+  box-shadow:0 4px 20px rgba(0,0,0,.12);padding:6px
+}
+.ms-dropdown.open{display:block}
+.ms-opt{
+  display:flex;align-items:center;gap:8px;padding:8px 10px;
+  border-radius:7px;cursor:pointer;font-size:12px;color:#1a1a1a;transition:background .15s
+}
+.ms-opt:hover{background:#f5f5f5}
+.ms-opt input[type=checkbox]{accent-color:#4285F4;width:14px;height:14px;cursor:pointer;flex-shrink:0}
+.ms-opt.all-opt{color:#4285F4;font-weight:600;border-bottom:1px solid #eee;border-radius:0;margin-bottom:4px;padding-bottom:10px}
+.dot-c{width:9px;height:9px;border-radius:3px;flex-shrink:0}
+
+/* Main */
+.main{padding:20px 24px;max-width:1200px;margin:0 auto}
+
+/* Section label */
+.sec{font-size:11px;font-weight:700;color:#aaa;text-transform:uppercase;letter-spacing:.6px;margin:22px 0 10px;display:flex;align-items:center;gap:8px}
+.sec::after{content:'';flex:1;height:1px;background:#e8e8e8}
+
+/* KPI row */
+.kpi-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:4px}
+.kpi{background:#fff;border-radius:10px;padding:16px;border:1px solid #e8e8e8}
+.kpi-label{font-size:11px;color:#888;margin-bottom:6px;font-weight:500;text-transform:uppercase;letter-spacing:.4px}
+.kpi-val{font-size:26px;font-weight:700;color:#1a1a1a}
+.kpi-sub{font-size:11px;margin-top:4px;font-weight:600}
+
+/* Grid */
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:16px}
+.card{background:#fff;border-radius:10px;border:1px solid #e8e8e8;padding:18px}
+.card.full{grid-column:1/-1}
+.card-title{font-size:13px;font-weight:600;color:#333;margin-bottom:14px}
+
+/* Stat rows */
+.stat-row{display:flex;align-items:center;justify-content:space-between;padding:9px 0;border-bottom:1px solid #f5f5f5}
+.stat-row:last-child{border-bottom:none}
+.stat-left{font-size:13px;color:#444;display:flex;align-items:center;gap:7px}
+.stat-right{display:flex;align-items:center;gap:8px}
+.stat-val{font-size:15px;font-weight:700;color:#1a1a1a}
+
+/* Bar rows */
+.bar-wrap{margin-bottom:8px}
+.bar-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:4px}
+.bar-name{font-size:12px;color:#555}
+.bar-num{font-size:12px;font-weight:700;color:#1a1a1a}
+.bar-track{width:100%;background:#f0f0f0;border-radius:5px;height:14px;overflow:hidden}
+.bar-fill{height:100%;border-radius:5px;transition:width .4s}
+
+/* Badges */
+.badge{display:inline-block;padding:3px 9px;border-radius:20px;font-size:11px;font-weight:600}
+.b-green {background:#e6f4ea;color:#1e7e34}
+.b-blue  {background:#e8f0fe;color:#1a56b0}
+.b-amber {background:#fef3e2;color:#996600}
+.b-red   {background:#fce8e6;color:#c5221f}
+.b-gray  {background:#f1f3f4;color:#555}
+.b-purple{background:#f3e8fd;color:#6200ea}
+.b-cyan  {background:#e0f7fa;color:#006064}
+
+/* Table */
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;padding:9px 12px;font-size:11px;font-weight:600;color:#888;border-bottom:1px solid #eee;text-transform:uppercase;letter-spacing:.4px;white-space:nowrap}
+td{padding:10px 12px;border-bottom:1px solid #f5f5f5;color:#1a1a1a}
+tr:last-child td{border-bottom:none}
+tr:hover td{background:#fafafa}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px}
+
+/* Legend */
+.legend{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:10px;font-size:12px;color:#555}
+.legend span{display:flex;align-items:center;gap:5px}
+.leg-dot{width:11px;height:11px;border-radius:3px;flex-shrink:0}
+
+.footer{text-align:center;font-size:11px;color:#bbb;padding:20px 0}
+@media(max-width:650px){.grid2{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+
+<!-- Loading Screen -->
+<div id="loadingScreen">
+  <div class="spinner"></div>
+  <div class="load-text">Loading dashboard data...</div>
+</div>
+
+<!-- Topbar -->
+<div class="topbar">
+  <div>
+    <div style="font-size:17px;font-weight:600">📊 CFYE Intern Performance Dashboard</div>
+    <div class="sub" id="lastUpdated">Loading...</div>
+  </div>
+  <div class="filters">
+    <div class="filter-group">
+      <label>Intern</label>
+      <div class="ms-wrapper" id="wIntern">
+        <div class="ms-trigger" id="tIntern" onclick="toggleDD('intern')">All Interns</div>
+        <div class="ms-dropdown" id="dIntern">
+          <div class="ms-opt all-opt" onclick="toggleAll('intern')">
+            <input type="checkbox" id="intern__all" checked> Select All
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="filter-group">
+      <label>Date</label>
+      <div class="ms-wrapper" id="wDate">
+        <div class="ms-trigger" id="tDate" onclick="toggleDD('date')">All Dates</div>
+        <div class="ms-dropdown" id="dDate">
+          <div class="ms-opt all-opt" onclick="toggleAll('date')">
+            <input type="checkbox" id="date__all" checked> Select All
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="main">
+  <div class="sec">Overall</div>
+  <div class="kpi-row" id="kpiRow"></div>
+
+  <div class="sec">Call Status Breakdown</div>
+  <div class="grid2">
+    <div class="card">
+      <div class="card-title">Status counts &amp; % of Contacted</div>
+      <div id="statusStats"></div>
+    </div>
+    <div class="card">
+      <div class="card-title">Total Contacted per Intern</div>
+      <div id="callsBars"></div>
+    </div>
+  </div>
+
+  <div class="sec">Beneficiary Breakdown (of Answered)</div>
+  <div class="grid2">
+    <div class="card">
+      <div class="card-title">Beneficiary counts &amp; % of Answered</div>
+      <div id="benStats"></div>
+    </div>
+    <div class="card">
+      <div class="card-title">Employment &amp; Proof Summary</div>
+      <div id="empSummary"></div>
+    </div>
+  </div>
+
+  <div class="sec">Calls per Hour of Day</div>
+  <div class="card full" style="margin-bottom:16px">
+    <div class="card-title">Hourly breakdown by call status</div>
+    <div class="legend" id="hourLeg"></div>
+    <div style="position:relative;height:240px"><canvas id="hourChart"></canvas></div>
+  </div>
+
+  <div class="sec">Intern Breakdown Table</div>
+  <div class="card full">
+    <div style="overflow-x:auto">
+      <table>
+        <thead><tr>
+          <th>Intern</th>
+          <th>Total Calls</th>
+          <th>Contacted</th>
+          <th>Answered</th>
+          <th>No Answer</th>
+          <th>Call Back</th>
+          <th>Wrong #</th>
+          <th>Answer Rate</th>
+          <th>Employed</th>
+          <th>w/ Proof</th>
+          <th>w/o Proof</th>
+          <th>Emp Rate</th>
+          <th>Not Employed</th>
+          <th>Not Match</th>
+          <th>Don't Take</th>
+          <th>Not Interested</th>
+          <th>Duplicated</th>
+          <th>Forms</th>
+        </tr></thead>
+        <tbody id="tableBody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+<div class="footer">CFYE Follow-up Dashboard · Data live from Activity &amp; Sheet6</div>
+
+<script>
+// ── Colors ──
+const COLORS = {
+  "Abdelrahman" : "#4285F4",
+  "Ahmed Amr"   : "#0F9D58",
+  "Alaa Sawy"   : "#E91E8C",
+  "Ibrahim"     : "#F9AB00",
+  "Mariam"      : "#9C27B0",
+  "Mohamed"     : "#7B61FF",
+  "Sally"       : "#F4511E",
+  "Yassin"      : "#00ACC1"
+};
+function col(name){ return COLORS[name] || '#9E9E9E'; }
+
+let RAW = {}, DATES = [], TOTAL_CALLS_ALL = 0;
+let INTERNS = [];
+let iState = { all:true, sel:new Set() };
+let dState = { all:true, sel:new Set() };
+let hourChart;
+
+// ── Load data via google.script.run ──
+google.script.run
+  .withSuccessHandler(function(data) {
+    RAW            = data.interns;
+    DATES          = data.dates;
+    TOTAL_CALLS_ALL = data.totalCalls;
+    INTERNS        = Object.keys(RAW);
+
+    iState.sel = new Set(INTERNS);
+    dState.sel = new Set(DATES);
+
+    document.getElementById('lastUpdated').textContent = 'Last updated: ' + data.generated;
+
+    buildDD('intern', INTERNS, col);
+    buildDD('date',   DATES,   null);
+
+    document.getElementById('loadingScreen').style.display = 'none';
+    render();
+  })
+  .withFailureHandler(function(err) {
+    document.getElementById('loadingScreen').innerHTML =
+      '<div style="color:#c5221f;font-size:14px;padding:20px;text-align:center">Error loading data: ' + err.message + '</div>';
+  })
+  .getDataForClient();
+
+// ── Multi-select ──
+function buildDD(type, items, colorFn) {
+  const dd = document.getElementById('d' + (type==='intern' ? 'Intern' : 'Date'));
+  items.forEach(function(item) {
+    const d = document.createElement('div');
+    d.className = 'ms-opt';
+    d.innerHTML =
+      (colorFn ? '<span class="dot-c" style="background:' + colorFn(item) + '"></span>' : '') +
+      '<input type="checkbox" id="' + type + '__' + item + '" checked onchange="onCB(\'' + type + '\',\'' + item + '\')">' +
+      '<label for="' + type + '__' + item + '" style="cursor:pointer;flex:1">' + item + '</label>';
+    dd.appendChild(d);
+  });
+}
+
+function toggleDD(type) {
+  document.getElementById('d' + (type==='intern' ? 'Intern' : 'Date')).classList.toggle('open');
+}
+
+document.addEventListener('click', function(e) {
+  ['intern','date'].forEach(function(type) {
+    const w = document.getElementById('w' + (type==='intern' ? 'Intern' : 'Date'));
+    if (w && !w.contains(e.target))
+      document.getElementById('d' + (type==='intern' ? 'Intern' : 'Date')).classList.remove('open');
+  });
+});
+
+function toggleAll(type) {
+  const st    = type==='intern' ? iState : dState;
+  const items = type==='intern' ? INTERNS : DATES;
+  st.all = !st.all;
+  document.getElementById(type + '__all').checked = st.all;
+  st.sel = st.all ? new Set(items) : new Set();
+  items.forEach(function(it) {
+    const cb = document.getElementById(type + '__' + it);
+    if (cb) cb.checked = st.all;
+  });
+  updateTrigger(type);
+  render();
+}
+
+function onCB(type, item) {
+  const st    = type==='intern' ? iState : dState;
+  const items = type==='intern' ? INTERNS : DATES;
+  const cb = document.getElementById(type + '__' + item);
+  if (cb.checked) st.sel.add(item);
+  else            st.sel.delete(item);
+  st.all = st.sel.size === items.length;
+  document.getElementById(type + '__all').checked = st.all;
+  updateTrigger(type);
+  render();
+}
+
+function updateTrigger(type) {
+  const st = type==='intern' ? iState : dState;
+  const tr = document.getElementById('t' + (type==='intern' ? 'Intern' : 'Date'));
+  if      (st.all)           tr.textContent = type==='intern' ? 'All Interns' : 'All Dates';
+  else if (st.sel.size === 0) tr.textContent = 'None selected';
+  else if (st.sel.size === 1) tr.textContent = [...st.sel][0];
+  else                        tr.textContent = st.sel.size + ' selected';
+}
+
+// ── Helpers ──
+function pct(n, d) { return d ? Math.round(n / d * 100) : 0; }
+
+function getAgg() {
+  const names = [...iState.sel];
+  const dates = [...dState.sel];
+  const a = {
+    total_calls:0, contacted:0,
+    answered:0, no_answer:0, callback:0, wrong:0,
+    employed:0, emp_with_proof:0, emp_no_proof:0,
+    not_employed:0, not_match:0, dont_take:0,
+    not_interested:0, duplicated:0,
+    link_proof:0, forms:0, hours:{}
+  };
+
+  names.forEach(function(n) {
+    const d = RAW[n];
+    if (!d) return;
+
+    if (dState.all) {
+      a.total_calls    += d.total_calls;
+      a.contacted      += d.contacted;
+      a.answered       += d.answered;
+      a.no_answer      += d.no_answer;
+      a.callback       += d.callback;
+      a.wrong          += d.wrong;
+      a.employed       += d.employed;
+      a.emp_with_proof += d.emp_with_proof;
+      a.emp_no_proof   += d.emp_no_proof;
+      a.not_employed   += d.not_employed;
+      a.not_match      += d.not_match;
+      a.dont_take      += d.dont_take;
+      a.not_interested += d.not_interested;
+      a.duplicated     += d.duplicated;
+      a.link_proof     += d.link_proof;
+      a.forms          += d.forms;
+      Object.keys(d.hours).forEach(function(h) {
+        const hd = d.hours[h];
+        if (!a.hours[h]) a.hours[h] = { answered:0, no_answer:0, callback:0, wrong:0 };
+        a.hours[h].answered  += hd.answered;
+        a.hours[h].no_answer += hd.no_answer;
+        a.hours[h].callback  += hd.callback;
+        a.hours[h].wrong     += hd.wrong;
+      });
+    } else {
+      dates.forEach(function(day) {
+        const dd = d.days[day];
+        if (!dd) return;
+        a.total_calls    += dd.total_calls;
+        a.contacted      += dd.contacted;
+        a.answered       += dd.answered;
+        a.no_answer      += dd.no_answer;
+        a.callback       += dd.callback;
+        a.wrong          += dd.wrong;
+        a.employed       += dd.employed;
+        a.emp_with_proof += dd.emp_with_proof;
+        a.emp_no_proof   += dd.emp_no_proof;
+        a.not_employed   += dd.not_employed;
+        a.not_match      += dd.not_match;
+        a.dont_take      += dd.dont_take;
+        a.not_interested += dd.not_interested;
+        a.duplicated     += dd.duplicated;
+        a.link_proof     += dd.link_proof;
+        Object.keys(dd.hours).forEach(function(h) {
+          const hd = dd.hours[h];
+          if (!a.hours[h]) a.hours[h] = { answered:0, no_answer:0, callback:0, wrong:0 };
+          a.hours[h].answered  += hd.answered;
+          a.hours[h].no_answer += hd.no_answer;
+          a.hours[h].callback  += hd.callback;
+          a.hours[h].wrong     += hd.wrong;
+        });
+        if (d.dayForms && d.dayForms[day]) a.forms += d.dayForms[day];
+      });
+    }
+  });
+  return a;
+}
+
+function getRow(n) {
+  const d = RAW[n];
+  if (!d) return null;
+  if (dState.all) {
+    return {
+      name:n,
+      total_calls:d.total_calls, contacted:d.contacted,
+      answered:d.answered, no_answer:d.no_answer,
+      callback:d.callback, wrong:d.wrong,
+      employed:d.employed, emp_with_proof:d.emp_with_proof, emp_no_proof:d.emp_no_proof,
+      not_employed:d.not_employed, not_match:d.not_match, dont_take:d.dont_take,
+      not_interested:d.not_interested, duplicated:d.duplicated,
+      link_proof:d.link_proof, forms:d.forms
+    };
+  }
+  const r = {
+    name:n, total_calls:0, contacted:0,
+    answered:0, no_answer:0, callback:0, wrong:0,
+    employed:0, emp_with_proof:0, emp_no_proof:0,
+    not_employed:0, not_match:0, dont_take:0,
+    not_interested:0, duplicated:0, link_proof:0, forms:0
+  };
+  [...dState.sel].forEach(function(day) {
+    const dd = d.days[day];
+    if (dd) {
+      r.total_calls    += dd.total_calls;
+      r.contacted      += dd.contacted;
+      r.answered       += dd.answered;
+      r.no_answer      += dd.no_answer;
+      r.callback       += dd.callback;
+      r.wrong          += dd.wrong;
+      r.employed       += dd.employed;
+      r.emp_with_proof += dd.emp_with_proof;
+      r.emp_no_proof   += dd.emp_no_proof;
+      r.not_employed   += dd.not_employed;
+      r.not_match      += dd.not_match;
+      r.dont_take      += dd.dont_take;
+      r.not_interested += dd.not_interested;
+      r.duplicated     += dd.duplicated;
+      r.link_proof     += dd.link_proof;
+    }
+    if (d.dayForms && d.dayForms[day]) r.forms += d.dayForms[day];
+  });
+  return r;
+}
+
+// ── Render functions ──
+function renderKPI(a) {
+  const sheetTotal = (iState.all && dState.all) ? TOTAL_CALLS_ALL : a.total_calls;
+  const rows = [
+    ['Total Calls',         sheetTotal,       '',                                                    ''],
+    ['Total Contacted',     a.contacted,      '',                                                    ''],
+    ['Answered',            a.answered,       pct(a.answered,  a.contacted)  + '% of contacted',   'color:#1e7e34'],
+    ['No Answer',           a.no_answer,      pct(a.no_answer, a.contacted)  + '% of contacted',   'color:#c5221f'],
+    ['Call Back',           a.callback,       pct(a.callback,  a.contacted)  + '% of contacted',   'color:#996600'],
+    ['Wrong Number',        a.wrong,          pct(a.wrong,     a.contacted)  + '% of contacted',   'color:#555'],
+    ['Total Employed',      a.employed,       pct(a.employed,  a.answered)   + '% of answered',    'color:#1e7e34'],
+    ['Employed w/ Proof',   a.emp_with_proof, pct(a.emp_with_proof, a.employed) + '% of employed', 'color:#6200ea'],
+    ['Employed w/o Proof',  a.emp_no_proof,   pct(a.emp_no_proof,   a.employed) + '% of employed', 'color:#996600'],
+    ['Forms Filled',        a.forms,          '',                                                    ''],
+  ];
+  document.getElementById('kpiRow').innerHTML = rows.map(function(r) {
+    return '<div class="kpi"><div class="kpi-label">' + r[0] + '</div>'
+      + '<div class="kpi-val">' + r[1].toLocaleString() + '</div>'
+      + (r[2] ? '<div class="kpi-sub" style="' + r[3] + '">' + r[2] + '</div>' : '')
+      + '</div>';
+  }).join('');
+}
+
+function renderStatusStats(a) {
+  var items = [
+    ['Answered',     a.answered,  '#0F9D58', 'b-green'],
+    ['No Answer',    a.no_answer, '#EA4335', 'b-red'  ],
+    ['Call Back',    a.callback,  '#F9AB00', 'b-amber'],
+    ['Wrong Number', a.wrong,     '#9E9E9E', 'b-gray' ],
+  ];
+  document.getElementById('statusStats').innerHTML = items.map(function(it) {
+    return '<div class="stat-row">'
+      + '<div class="stat-left"><span style="width:10px;height:10px;border-radius:3px;background:' + it[2] + ';display:inline-block"></span>' + it[0] + '</div>'
+      + '<div class="stat-right"><div class="stat-val">' + it[1].toLocaleString() + '</div>'
+      + '<span class="badge ' + it[3] + '">' + pct(it[1], a.contacted) + '%</span></div></div>';
+  }).join('');
+}
+
+function renderBars(names) {
+  var rows = names.map(function(n) { return { name:n, val:getRow(n) ? getRow(n).contacted : 0 }; })
+                  .sort(function(a,b){ return b.val - a.val; });
+  var max = Math.max.apply(null, rows.map(function(r){ return r.val; }).concat([1]));
+  document.getElementById('callsBars').innerHTML = rows.map(function(r) {
+    return '<div class="bar-wrap">'
+      + '<div class="bar-top"><span class="bar-name">' + r.name + '</span><span class="bar-num">' + r.val.toLocaleString() + '</span></div>'
+      + '<div class="bar-track"><div class="bar-fill" style="width:' + Math.round(r.val/max*100) + '%;background:' + col(r.name) + '"></div></div>'
+      + '</div>';
+  }).join('');
+}
+
+function renderBenStats(a) {
+  var items = [
+    ['Employed',            a.employed,       '#0F9D58', 'b-green' ],
+    ['Not Employed',        a.not_employed,   '#EA4335', 'b-red'   ],
+    ['Not Match Criteria',  a.not_match,      '#F9AB00', 'b-amber' ],
+    ["Don't Take Service",  a.dont_take,      '#00ACC1', 'b-cyan'  ],
+    ['Not Interested',      a.not_interested, '#7B61FF', 'b-purple'],
+    ['Duplicated',          a.duplicated,     '#9E9E9E', 'b-gray'  ],
+  ];
+  document.getElementById('benStats').innerHTML = items.map(function(it) {
+    return '<div class="stat-row">'
+      + '<div class="stat-left"><span style="width:10px;height:10px;border-radius:3px;background:' + it[2] + ';display:inline-block"></span>' + it[0] + '</div>'
+      + '<div class="stat-right"><div class="stat-val">' + it[1].toLocaleString() + '</div>'
+      + '<span class="badge ' + it[3] + '">' + pct(it[1], a.answered) + '%</span></div></div>';
+  }).join('');
+}
+
+function renderEmpSummary(a) {
+  document.getElementById('empSummary').innerHTML =
+    '<div class="stat-row"><div class="stat-left">Employment Rate (of Answered)</div>'
+    + '<div class="stat-right"><div class="stat-val">' + pct(a.employed, a.answered) + '%</div></div></div>'
+
+    + '<div class="stat-row"><div class="stat-left">Total Employed</div>'
+    + '<div class="stat-right"><div class="stat-val">' + a.employed.toLocaleString() + '</div></div></div>'
+
+    + '<div class="stat-row"><div class="stat-left">Employed <b>with</b> Proof</div>'
+    + '<div class="stat-right"><div class="stat-val">' + a.emp_with_proof.toLocaleString() + '</div>'
+    + '<span class="badge b-purple">' + pct(a.emp_with_proof, a.employed) + '% of emp</span></div></div>'
+
+    + '<div class="stat-row"><div class="stat-left">Employed <b>without</b> Proof</div>'
+    + '<div class="stat-right"><div class="stat-val">' + a.emp_no_proof.toLocaleString() + '</div>'
+    + '<span class="badge b-amber">' + pct(a.emp_no_proof, a.employed) + '% of emp</span></div></div>';
+}
+
+function renderHour(a) {
+  var allH = [];
+  for (var i = 8; i <= 20; i++) allH.push(i);
+  var sets = [
+    { label:'Answered',     data:allH.map(function(h){ return a.hours[h] ? a.hours[h].answered  : 0; }), color:'#0F9D58' },
+    { label:'No Answer',    data:allH.map(function(h){ return a.hours[h] ? a.hours[h].no_answer : 0; }), color:'#EA4335' },
+    { label:'Call Back',    data:allH.map(function(h){ return a.hours[h] ? a.hours[h].callback  : 0; }), color:'#F9AB00' },
+    { label:'Wrong Number', data:allH.map(function(h){ return a.hours[h] ? a.hours[h].wrong     : 0; }), color:'#9E9E9E' },
+  ];
+  document.getElementById('hourLeg').innerHTML = sets.map(function(s) {
+    return '<span><span class="leg-dot" style="background:' + s.color + '"></span>' + s.label + '</span>';
+  }).join('');
+  if (hourChart) hourChart.destroy();
+  hourChart = new Chart(document.getElementById('hourChart'), {
+    type: 'bar',
+    data: {
+      labels: allH.map(function(h){ return h + ':00'; }),
+      datasets: sets.map(function(s) {
+        return { label:s.label, data:s.data, backgroundColor:s.color, borderRadius:4, borderSkipped:false };
+      })
+    },
+    options: {
+      responsive:true, maintainAspectRatio:false,
+      plugins:{ legend:{ display:false } },
+      scales:{
+        x:{ stacked:true, ticks:{ autoSkip:false, maxRotation:45, font:{ size:11 } }, grid:{ display:false } },
+        y:{ stacked:true, ticks:{ stepSize:5, font:{ size:11 } } }
+      }
+    }
+  });
+}
+
+function renderTable(names) {
+  var rows = names.map(function(n){ return getRow(n); })
+                  .filter(function(r){ return r !== null; })
+                  .sort(function(a,b){ return b.total_calls - a.total_calls; });
+  document.getElementById('tableBody').innerHTML = rows.map(function(r) {
+    var ar = pct(r.answered, r.contacted);
+    var er = pct(r.employed, r.answered);
+    var pr = pct(r.emp_with_proof, r.employed);
+    return '<tr>'
+      + '<td><span class="dot" style="background:' + col(r.name) + '"></span>' + r.name + '</td>'
+      + '<td><b>' + r.total_calls.toLocaleString() + '</b></td>'
+      + '<td>' + r.contacted.toLocaleString() + '</td>'
+      + '<td><span class="badge b-green">'  + r.answered      + '</span></td>'
+      + '<td><span class="badge b-red">'    + r.no_answer     + '</span></td>'
+      + '<td><span class="badge b-amber">'  + r.callback      + '</span></td>'
+      + '<td><span class="badge b-gray">'   + r.wrong         + '</span></td>'
+      + '<td><span class="badge ' + (ar>=50?'b-green':ar>=30?'b-amber':'b-red') + '">' + ar + '%</span></td>'
+      + '<td><span class="badge b-green">'  + r.employed      + '</span></td>'
+      + '<td><span class="badge b-purple">' + r.emp_with_proof + '</span></td>'
+      + '<td><span class="badge b-amber">'  + r.emp_no_proof  + '</span></td>'
+      + '<td><span class="badge ' + (er>=30?'b-green':er>=15?'b-amber':'b-red') + '">' + er + '%</span></td>'
+      + '<td><span class="badge b-red">'    + r.not_employed  + '</span></td>'
+      + '<td><span class="badge b-amber">'  + r.not_match     + '</span></td>'
+      + '<td><span class="badge b-cyan">'   + r.dont_take     + '</span></td>'
+      + '<td><span class="badge b-purple">' + r.not_interested + '</span></td>'
+      + '<td><span class="badge b-gray">'   + r.duplicated    + '</span></td>'
+      + '<td><span class="badge b-blue">'   + r.forms         + '</span></td>'
+      + '</tr>';
+  }).join('');
+}
+
+function render() {
+  var names = [...iState.sel];
+  var a = getAgg();
+  renderKPI(a);
+  renderStatusStats(a);
+  renderBars(names);
+  renderBenStats(a);
+  renderEmpSummary(a);
+  renderHour(a);
+  renderTable(names);
+}
+<\/script>
+</body>
+</html>`;
+}
